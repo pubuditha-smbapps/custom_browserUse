@@ -214,7 +214,7 @@ class CreateAgentTaskEvent(BaseEvent):
 			else None,
 			agent_session_id=str(agent.session_id),
 			task=agent.task,
-			llm_model=agent.llm.model_name,
+			llm_model=getattr(agent.llm, 'model_name', getattr(agent.llm, 'model', 'unknown')),
 			agent_state=agent.state.model_dump() if hasattr(agent.state, 'model_dump') else {},
 			stopped=False,
 			paused=False,

@@ -506,25 +506,15 @@ class ChatGoogle(BaseChatModel):
 			try:
 				return await _make_api_call()
 			except ModelProviderError as e:
-				# Retry if status code is in retryable list and we have attempts left
-				if e.status_code in self.retryable_status_codes and attempt < self.max_retries - 1:
-					# Exponential backoff with jitter: base_delay * 2^attempt + random jitter
-					delay = min(self.retry_base_delay * (2**attempt), self.retry_max_delay)
-					jitter = random.uniform(0, delay * 0.1)  # 10% jitter
-					total_delay = delay + jitter
-					self.logger.warning(
-						f'⚠️ Got {e.status_code} error, retrying in {total_delay:.1f}s... (attempt {attempt + 1}/{self.max_retries})'
-					)
-					await asyncio.sleep(total_delay)
-					continue
-				# Otherwise raise
-				raise
+				status_code = e.status_code
+				error_message = e.message
+				original_error = e
 			except Exception as e:
-				# For non-ModelProviderError, wrap and raise
+				# For non-ModelProviderError, try to extract status code
 				error_message = str(e)
-				status_code: int | None = None
+				status_code = None
+				original_error = e
 
-				# Try to extract status code if available
 				if hasattr(e, 'response'):
 					response_obj = getattr(e, 'response', None)
 					if response_obj and hasattr(response_obj, 'status_code'):
@@ -549,12 +539,38 @@ class ChatGoogle(BaseChatModel):
 					for indicator in ['service unavailable', 'internal server error', 'bad gateway', '503', '502', '500']
 				):
 					status_code = 503
+				else:
+					status_code = 502
 
-				raise ModelProviderError(
-					message=error_message,
-					status_code=status_code or 502,
-					model=self.name,
-				) from e
+			# Retry if status code is in retryable list and we have attempts left
+			if status_code in self.retryable_status_codes and attempt < self.max_retries - 1:
+				if status_code == 429:
+					# Hardcoded 20s delay for 429 Resource Exhausted
+					delay = 20.0
+					self.logger.warning(
+						f'⚠️ Got 429 Rate Limit error, waiting {delay}s before retry... (attempt {attempt + 1}/{self.max_retries})'
+					)
+				else:
+					# Exponential backoff with jitter for other errors
+					delay = min(self.retry_base_delay * (2**attempt), self.retry_max_delay)
+					jitter = random.uniform(0, delay * 0.1)  # 10% jitter
+					delay = delay + jitter
+					self.logger.warning(
+						f'⚠️ Got {status_code} error, retrying in {delay:.1f}s... (attempt {attempt + 1}/{self.max_retries})'
+					)
+				
+				await asyncio.sleep(delay)
+				continue
+
+			# If we exhausted attempts or it's not retryable, raise ModelProviderError
+			if isinstance(original_error, ModelProviderError):
+				raise original_error
+			
+			raise ModelProviderError(
+				message=error_message,
+				status_code=status_code or 502,
+				model=self.name,
+			) from original_error
 
 		raise RuntimeError('Retry loop completed without return or exception')
 

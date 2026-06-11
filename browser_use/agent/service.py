@@ -2743,6 +2743,21 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		for i, action in enumerate(actions):
 			# Get action name from the action model BEFORE try block to ensure it's always available in except
 			action_data = action.model_dump(exclude_unset=True)
+
+			if self.sensitive_data:
+				action_str = json.dumps(action_data)
+				for key, value in self.sensitive_data.items():
+					if isinstance(value, dict):
+						for sub_key, sub_value in value.items():
+							if isinstance(sub_value, str):
+								action_str = action_str.replace(f'<secret>{sub_key}</secret>', sub_value)
+								action_str = action_str.replace(sub_key, sub_value)
+					elif isinstance(value, str):
+						action_str = action_str.replace(f'<secret>{key}</secret>', value)
+						action_str = action_str.replace(key, value)
+				action_data = json.loads(action_str)
+				action = type(action)(**action_data)
+
 			action_name = next(iter(action_data.keys())) if action_data else 'unknown'
 
 			if i > 0:

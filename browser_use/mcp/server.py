@@ -94,6 +94,7 @@ from browser_use import ActionModel, Agent
 from browser_use.browser import BrowserProfile, BrowserSession
 from browser_use.config import get_default_llm, get_default_profile, load_browser_use_config
 from browser_use.filesystem.file_system import FileSystem
+from browser_use.llm.google.chat import ChatGoogle
 from browser_use.llm.openai.chat import ChatOpenAI
 from browser_use.tools.service import Tools
 
@@ -200,6 +201,7 @@ class BrowserUseServer:
 		self.file_system: FileSystem | None = None
 		self._telemetry = ProductTelemetry()
 		self._start_time = time.time()
+		self._init_lock = asyncio.Lock()
 
 		# Session management
 		self.active_sessions: dict[str, dict[str, Any]] = {}  # session_id -> session info
@@ -415,6 +417,13 @@ class BrowserUseServer:
 								'description': 'Whether to use vision capabilities (screenshots) for the agent',
 								'default': True,
 							},
+							'sensitive_data': {
+								'type': 'object',
+								'additionalProperties': {
+									'type': 'string'
+								},
+								'description': 'Dictionary of sensitive data to be replaced with placeholders',
+							},
 						},
 						'required': ['task'],
 					},
@@ -496,6 +505,7 @@ class BrowserUseServer:
 				model=arguments.get('model'),
 				allowed_domains=arguments.get('allowed_domains'),
 				use_vision=arguments.get('use_vision', True),
+				sensitive_data=arguments.get('sensitive_data'),
 			)
 
 		# Browser session management tools (don't require active session)
@@ -573,66 +583,77 @@ class BrowserUseServer:
 		if self.browser_session:
 			return
 
-		# Ensure all logging goes to stderr before browser initialization
-		_ensure_all_loggers_use_stderr()
+		async with self._init_lock:
+			# Double-check inside lock
+			if self.browser_session:
+				return
 
-		logger.debug('Initializing browser session...')
+			# Ensure all logging goes to stderr before browser initialization
+			_ensure_all_loggers_use_stderr()
 
-		# Get profile config
-		profile_config = get_default_profile(self.config)
+			logger.debug('Initializing browser session...')
 
-		# Merge profile config with defaults and overrides
-		profile_data = {
-			'downloads_path': str(Path.home() / 'Downloads' / 'browser-use-mcp'),
-			'wait_between_actions': 0.5,
-			'keep_alive': True,
-			'user_data_dir': '~/.config/browseruse/profiles/default',
-			'device_scale_factor': 1.0,
-			'disable_security': False,
-			'headless': False,
-			**profile_config,  # Config values override defaults
-		}
+			# Get profile config
+			profile_config = get_default_profile(self.config)
 
-		# Tool parameter overrides (highest priority)
-		if allowed_domains is not None:
-			profile_data['allowed_domains'] = allowed_domains
+			# Merge profile config with defaults and overrides
+			profile_data: dict[str, Any] = {
+				'downloads_path': str(Path.home() / 'Downloads' / 'browser-use-mcp'),
+				'wait_between_actions': 0.5,
+				'keep_alive': True,
+				'user_data_dir': '~/.config/browseruse/profiles/default',
+				'device_scale_factor': 1.0,
+				'disable_security': False,
+				'headless': False,
+				**profile_config,  # Config values override defaults
+			}
 
-		# Merge any additional kwargs that are valid BrowserProfile fields
-		for key, value in kwargs.items():
-			profile_data[key] = value
+			# Tool parameter overrides (highest priority)
+			if allowed_domains is not None:
+				profile_data['allowed_domains'] = allowed_domains
 
-		# Create browser profile
-		profile = BrowserProfile(**profile_data)
+			# Merge any additional kwargs that are valid BrowserProfile fields
+			for key, value in kwargs.items():
+				profile_data[key] = value
 
-		# Create browser session
-		self.browser_session = BrowserSession(browser_profile=profile)
-		await self.browser_session.start()
+			# Create browser profile
+			profile = BrowserProfile(**profile_data)
 
-		# Track the session for management
-		self._track_session(self.browser_session)
+			# Create browser session
+			try:
+				self.browser_session = BrowserSession(browser_profile=profile)
+				await self.browser_session.start()
+			except Exception as e:
+				self.browser_session = None
+				logger.error(f'Failed to initialize browser session: {e}', exc_info=True)
+				raise
 
-		# Create tools for direct actions
-		self.tools = Tools()
+			# Track the session for management
+			self._track_session(self.browser_session)
 
-		# Initialize LLM from config
-		llm_config = get_default_llm(self.config)
-		base_url = llm_config.get('base_url', None)
-		kwargs = {}
-		if base_url:
-			kwargs['base_url'] = base_url
-		if api_key := llm_config.get('api_key'):
-			self.llm = ChatOpenAI(
-				model=llm_config.get('model', 'gpt-o4-mini'),
-				api_key=api_key,
-				temperature=llm_config.get('temperature', 0.7),
-				**kwargs,
-			)
+			# Create tools for direct actions
+			self.tools = Tools()
 
-		# Initialize FileSystem for extraction actions
-		file_system_path = profile_config.get('file_system_path', '~/.browser-use-mcp')
-		self.file_system = FileSystem(base_dir=Path(file_system_path).expanduser())
+			# Initialize LLM from config
+			llm_config = get_default_llm(self.config)
+			base_url = llm_config.get('base_url', None)
+			kwargs_llm = {}
+			if base_url:
+				kwargs_llm['base_url'] = base_url
+			if api_key := llm_config.get('api_key'):
+				self.llm = ChatOpenAI(
+					model=llm_config.get('model', 'gpt-o4-mini'),
+					api_key=api_key,
+					temperature=llm_config.get('temperature', 0.7),
+					max_retries=int(os.getenv('BROWSER_USE_LLM_MAX_RETRIES', '7')),
+					**kwargs_llm,
+				)
 
-		logger.debug('Browser session initialized')
+			# Initialize FileSystem for extraction actions
+			file_system_path = profile_config.get('file_system_path', '~/.browser-use-mcp')
+			self.file_system = FileSystem(base_dir=Path(file_system_path).expanduser())
+
+			logger.debug('Browser session initialized')
 
 	async def _retry_with_browser_use_agent(
 		self,
@@ -641,6 +662,7 @@ class BrowserUseServer:
 		model: str | None = None,
 		allowed_domains: list[str] | None = None,
 		use_vision: bool = True,
+		sensitive_data: dict[str, str | dict[str, str]] | None = None,
 	) -> str:
 		"""Run an autonomous agent task."""
 		logger.debug(f'Running agent task: {task}')
@@ -652,6 +674,7 @@ class BrowserUseServer:
 		model_provider = llm_config.get('model_provider') or os.getenv('MODEL_PROVIDER')
 
 		# Get Bedrock-specific config
+		retries = int(os.getenv('BROWSER_USE_LLM_MAX_RETRIES', '7'))
 		if model_provider and model_provider.lower() == 'bedrock':
 			llm_model = llm_config.get('model') or os.getenv('MODEL') or 'us.anthropic.claude-sonnet-4-20250514-v1:0'
 			aws_region = llm_config.get('region') or os.getenv('REGION')
@@ -664,23 +687,40 @@ class BrowserUseServer:
 				aws_sso_auth=aws_sso_auth,
 			)
 		else:
-			api_key = llm_config.get('api_key') or os.getenv('OPENAI_API_KEY')
-			if not api_key:
-				return 'Error: OPENAI_API_KEY not set in config or environment'
+			# Check if we should use Gemini
+			gemini_key = os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY') or os.getenv('GOOGLE_GENERATIVE_AI_API_KEY')
+			explicit_model = model or llm_config.get('model', 'gpt-4o')
+			
+			if (model_provider and model_provider.lower() == 'gemini') or explicit_model.startswith('gemini') or (gemini_key and not os.getenv('OPENAI_API_KEY')):
+				if not gemini_key:
+					return 'Error: GEMINI_API_KEY or GOOGLE_API_KEY not set in config or environment'
+				
+				# Ensure model has a sensible default if it was 'gpt-4o' implicitly
+				llm_model = 'gemini-2.5-flash' if explicit_model == 'gpt-4o' else explicit_model
+				
+				llm = ChatGoogle(
+					model=llm_model,
+					api_key=gemini_key,
+					temperature=llm_config.get('temperature', 0.7),
+					max_retries=retries,
+				)
+			else:
+				# Default to OpenAI
+				api_key = llm_config.get('api_key') or os.getenv('OPENAI_API_KEY')
+				if not api_key:
+					return 'Error: OPENAI_API_KEY not set in config or environment'
 
-			# Use explicit model from tool call, otherwise fall back to configured default
-			llm_model = model or llm_config.get('model', 'gpt-4o')
-
-			base_url = llm_config.get('base_url', None)
-			kwargs = {}
-			if base_url:
-				kwargs['base_url'] = base_url
-			llm = ChatOpenAI(
-				model=llm_model,
-				api_key=api_key,
-				temperature=llm_config.get('temperature', 0.7),
-				**kwargs,
-			)
+				base_url = llm_config.get('base_url', None)
+				kwargs = {}
+				if base_url:
+					kwargs['base_url'] = base_url
+				llm = ChatOpenAI(
+					model=explicit_model,
+					api_key=api_key,
+					temperature=llm_config.get('temperature', 0.7),
+					max_retries=retries,
+					**kwargs,
+				)
 
 		# Get profile config and merge with tool parameters
 		profile_config = get_default_profile(self.config)
@@ -698,9 +738,11 @@ class BrowserUseServer:
 		# Create and run agent
 		agent = Agent(
 			task=task,
-			llm=llm,
+			llm=llm,  # type: ignore
 			browser_profile=profile,
 			use_vision=use_vision,
+			demo_mode=os.getenv('BROWSER_USE_DEMO_MODE', 'false').lower() == 'true',
+			sensitive_data=sensitive_data,
 		)
 
 		try:
