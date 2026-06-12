@@ -46,15 +46,14 @@ class CustomBrowserUseServer(BrowserUseServer):
         else:
             # Default: google-genai
             from browser_use.llm import ChatGoogle
-            api_key = (
-                os.getenv('BROWSER_USE_GOOGLE_API_KEY')
-                or os.getenv('GOOGLE_API_KEY')
-                or os.getenv('GEMINI_API_KEY')
-                or os.getenv('GOOGLE_GENERATIVE_AI_API_KEY')
-                or llm_config.get('api_key')
-            )
+            api_key = os.getenv('BROWSER_USE_GOOGLE_API_KEY')
             if api_key == 'your-openai-api-key-here':
                 api_key = None
+                
+            if api_key:
+                logger.info(f"VERIFICATION (Init): Using API Key starting with {api_key[:15]}...")
+                print(f"VERIFICATION (Init): Using API Key starting with {api_key[:15]}...", flush=True)
+
             if not api_key:
                 logger.error("No Google API key found — extract_content will fail")
                 return
@@ -102,14 +101,13 @@ class CustomBrowserUseServer(BrowserUseServer):
         else:
             from browser_use.llm import ChatGoogle
                 
-            api_key = (
-                os.getenv('BROWSER_USE_GOOGLE_API_KEY') 
-                or os.getenv('GOOGLE_API_KEY') 
-                or os.getenv('GEMINI_API_KEY')
-                or llm_config.get('api_key')
-            )
+            api_key = os.getenv('BROWSER_USE_GOOGLE_API_KEY') 
             if api_key == 'your-openai-api-key-here':
                 api_key = None
+                
+            if api_key:
+                logger.info(f"VERIFICATION (Agent): Using API Key starting with {api_key[:15]}...")
+                print(f"VERIFICATION (Agent): Using API Key starting with {api_key[:15]}...", flush=True)
                 
             if not api_key:
                 return 'Error: BROWSER_USE_GOOGLE_API_KEY or GOOGLE_API_KEY not set in config or environment for google-genai provider'
